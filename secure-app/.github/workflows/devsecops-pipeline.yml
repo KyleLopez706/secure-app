@@ -1,7 +1,21 @@
-# ============================================================
-#  DevSecOps Pipeline — secure-app
-#  Stages: dependency scan → unit tests → build → image scan → deploy
-# ============================================================
+# =============================================================
+#  DevSecOps Pipeline — Iteration 2
+#  secure-app · GitHub Actions · self-contained
+#
+#  Job graph:
+#
+#    lint-and-sast ──┐
+#    dependency-scan ┼──► test ──► build ──► security-gate ──► promote
+#    secret-scan ────┘
+#
+#  Artifacts produced:
+#    • semgrep-report.json        (SAST findings)
+#    • pip-audit-report.json      (dependency CVEs)
+#    • gitleaks-report.json       (secret scan)
+#    • trivy-vuln-report.sarif    (container CVEs)
+#    • sbom.cyclonedx.json        (Software Bill of Materials)
+#    • trusted-build-manifest.json (promotion record)
+# =============================================================
 
 name: DevSecOps Pipeline
 
@@ -13,26 +27,89 @@ on:
 
 env:
   IMAGE_NAME: secure-app
+  # Stable, commit-pinned tag — the single source of truth for this build
   IMAGE_TAG: ${{ github.sha }}
-  REGISTRY: ghcr.io/${{ github.repository_owner }}
 
+# ── Permissions ───────────────────────────────────────────────
+# Least-privilege: only what each stage actually needs.
+permissions:
+  contents: read
+  security-events: write   # needed to upload SARIF to GitHub Code Scanning
+
+# =============================================================
+# JOB 1A · SAST — Semgrep
+# =============================================================
 jobs:
-  # ──────────────────────────────────────────────────────────
-  # JOB 1 · Dependency Vulnerability Scan
-  # ──────────────────────────────────────────────────────────
-  dependency-scan:
-    name: Dependency Scan (pip-audit)
+  lint-and-sast:
+    name: "SAST · Semgrep"
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Run Semgrep
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: .semgrep.yml
+          generateSarif: "1"
+          # Exit 1 on any ERROR-level finding
+          auditOn: error
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+
+      - name: Save Semgrep JSON report
+        if: always()
+        run: |
+          # returntocorp/semgrep-action writes semgrep.sarif;
+          # we also emit a lightweight JSON summary for the artifact bundle.
+          python - <<'EOF'
+          import json, pathlib, datetime
+
+          sarif = json.loads(pathlib.Path("semgrep.sarif").read_text())
+          runs  = sarif.get("runs", [{}])
+          results = runs[0].get("results", []) if runs else []
+          errors  = [r for r in results if r.get("level") == "error"]
+
+          summary = {
+              "tool":       "semgrep",
+              "timestamp":  datetime.datetime.utcnow().isoformat() + "Z",
+              "total":      len(results),
+              "errors":     len(errors),
+              "passed":     len(errors) == 0,
+          }
+          pathlib.Path("semgrep-report.json").write_text(json.dumps(summary, indent=2))
+          EOF
+
+      - name: Upload Semgrep report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+          retention-days: 30
+
+
+# =============================================================
+# JOB 1B · Dependency Vulnerability Scan — pip-audit
+# =============================================================
+  dependency-scan:
+    name: "Dependency Scan · pip-audit"
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-          cache: "pip"
+          cache: pip
 
       - name: Install pip-audit
         run: pip install pip-audit==2.9.0
@@ -43,38 +120,75 @@ jobs:
             --requirement requirements.txt \
             --format json \
             --output pip-audit-report.json
-          pip-audit \
-            --requirement requirements.txt
+          # Also print human-readable table to the log
+          pip-audit --requirement requirements.txt
 
-      - name: Upload audit report
+      - name: Upload pip-audit report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pip-audit-report
           path: pip-audit-report.json
+          retention-days: 30
 
-  # ──────────────────────────────────────────────────────────
-  # JOB 2 · Unit Tests
-  # ──────────────────────────────────────────────────────────
-  unit-tests:
-    name: Unit Tests (pytest)
+
+# =============================================================
+# JOB 1C · Secret Scan — Gitleaks
+# =============================================================
+  secret-scan:
+    name: "Secret Scan · Gitleaks"
     runs-on: ubuntu-24.04
-    needs: dependency-scan
 
     steps:
-      - name: Checkout source
+      - name: Checkout (full history for Gitleaks)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: >
+            detect
+            --source .
+            --redact
+            --exit-code 1
+            --report-format json
+            --report-path gitleaks-report.json
+
+      - name: Upload Gitleaks report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          retention-days: 30
+
+
+# =============================================================
+# JOB 2 · Unit Tests — pytest (gated on all three scans)
+# =============================================================
+  test:
+    name: "Unit Tests · pytest"
+    runs-on: ubuntu-24.04
+    needs: [lint-and-sast, dependency-scan, secret-scan]
+
+    steps:
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-          cache: "pip"
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run pytest with coverage
+      - name: Run pytest
         run: |
           pytest tests/ \
             --tb=short \
@@ -89,43 +203,48 @@ jobs:
         with:
           name: coverage-report
           path: coverage.xml
+          retention-days: 30
 
-  # ──────────────────────────────────────────────────────────
-  # JOB 3 · Build Container Image
-  # ──────────────────────────────────────────────────────────
+
+# =============================================================
+# JOB 3 · Build Container Image (gated on tests)
+# =============================================================
   build:
-    name: Build Container Image
+    name: "Build · Docker"
     runs-on: ubuntu-24.04
-    needs: unit-tests
+    needs: test
 
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build image (no push yet)
+      - name: Build image to tarball (no push — promotion happens later)
         uses: docker/build-push-action@v6
         with:
           context: .
           push: false
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          tags: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           outputs: type=docker,dest=/tmp/image.tar
+          provenance: false   # keep tar simple; provenance added at promotion
 
       - name: Upload image tarball
         uses: actions/upload-artifact@v4
         with:
           name: container-image
           path: /tmp/image.tar
+          retention-days: 1   # short TTL — only needed for the scan job
 
-  # ──────────────────────────────────────────────────────────
-  # JOB 4 · Container Vulnerability Scan
-  # ──────────────────────────────────────────────────────────
-  container-scan:
-    name: Container Scan (Trivy)
+
+# =============================================================
+# JOB 4 · Security Gate — Trivy + Syft SBOM (gated on build)
+# =============================================================
+  security-gate:
+    name: "Security Gate · Trivy + Syft SBOM"
     runs-on: ubuntu-24.04
     needs: build
 
@@ -136,72 +255,202 @@ jobs:
           name: container-image
           path: /tmp
 
-      - name: Load image into Docker
+      - name: Load image into Docker daemon
         run: docker load --input /tmp/image.tar
 
-      - name: Run Trivy vulnerability scan
+      # ── 4a. Container Vulnerability Scan ──────────────────────
+      - name: Run Trivy (CRITICAL + HIGH, block on unfixed)
         uses: aquasecurity/trivy-action@0.31.0
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-          format: "table"
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: sarif
+          output: trivy-vuln-report.sarif
           exit-code: "1"
           ignore-unfixed: true
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
-          output: trivy-report.txt
 
-      - name: Upload Trivy report
+      - name: Upload Trivy SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-vuln-report.sarif
+
+      - name: Also export Trivy as table (human-readable log)
+        if: always()
+        uses: aquasecurity/trivy-action@0.31.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: table
+          exit-code: "0"       # log-only; the SARIF run above already gates
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Upload Trivy SARIF artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: trivy-report
-          path: trivy-report.txt
+          name: trivy-vuln-report
+          path: trivy-vuln-report.sarif
+          retention-days: 30
 
-  # ──────────────────────────────────────────────────────────
-  # JOB 5 · Publish & Deploy
-  # ──────────────────────────────────────────────────────────
-  deploy:
-    name: Publish Image & Deploy
+      # ── 4b. SBOM Generation — Syft (CycloneDX JSON) ───────────
+      - name: Install Syft
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+            | sh -s -- -b /usr/local/bin v1.4.1
+
+      - name: Generate SBOM
+        run: |
+          syft \
+            docker:${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }} \
+            --output cyclonedx-json=sbom.cyclonedx.json \
+            --source-name "${{ env.IMAGE_NAME }}" \
+            --source-version "${{ env.IMAGE_TAG }}"
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cyclonedx.json
+          retention-days: 90   # long retention — compliance / audit evidence
+
+
+# =============================================================
+# JOB 5 · Promote — Trusted Build Manifest (main branch only)
+# =============================================================
+  promote:
+    name: "Promote · Trusted Build Manifest"
     runs-on: ubuntu-24.04
-    needs: container-scan
+    needs: security-gate
+    # Only promote commits that land on main — PRs get full scan but no promotion
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
 
-    permissions:
-      contents: read
-      packages: write
-
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      # Download every scan artifact so we can embed digests in the manifest
+      - name: Download pip-audit report
+        uses: actions/download-artifact@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: pip-audit-report
+          path: ./artifacts
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
+      - name: Download Semgrep report
+        uses: actions/download-artifact@v4
         with:
-          context: .
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          name: semgrep-report
+          path: ./artifacts
 
-      - name: Deployment summary
+      - name: Download SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: ./artifacts
+
+      - name: Generate Trusted Build Manifest
+        env:
+          GH_SHA: ${{ github.sha }}
+          GH_REF: ${{ github.ref }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          echo "### ✅ Deployment Successful" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Image | \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Tag   | \`${{ env.IMAGE_TAG }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Ref   | \`${{ github.ref }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Actor | \`${{ github.actor }}\` |" >> $GITHUB_STEP_SUMMARY
+          python - <<'EOF'
+          import json, hashlib, datetime, os, pathlib
+
+          def sha256(path):
+              h = hashlib.sha256()
+              h.update(pathlib.Path(path).read_bytes())
+              return h.hexdigest()
+
+          manifest = {
+              "schema_version": "1.0",
+              "build": {
+                  "image_name":  os.environ["IMAGE_NAME"],
+                  "image_tag":   os.environ["IMAGE_TAG"],
+                  "commit_sha":  os.environ["GH_SHA"],
+                  "ref":         os.environ["GH_REF"],
+                  "repository":  os.environ["GH_REPO"],
+                  "run_id":      os.environ["GH_RUN_ID"],
+                  "actor":       os.environ["GH_ACTOR"],
+                  "built_at":    datetime.datetime.utcnow().isoformat() + "Z",
+              },
+              "gates_passed": {
+                  "sast":              True,
+                  "dependency_scan":   True,
+                  "secret_scan":       True,
+                  "unit_tests":        True,
+                  "container_scan":    True,
+                  "sbom_generated":    True,
+              },
+              "artifact_digests": {
+                  "sbom.cyclonedx.json":    sha256("artifacts/sbom.cyclonedx.json"),
+                  "pip-audit-report.json":  sha256("artifacts/pip-audit-report.json"),
+                  "semgrep-report.json":    sha256("artifacts/semgrep-report.json"),
+              },
+              "trusted": True,
+          }
+
+          pathlib.Path("trusted-build-manifest.json").write_text(
+              json.dumps(manifest, indent=2)
+          )
+          print(json.dumps(manifest, indent=2))
+          EOF
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+
+      - name: Upload Trusted Build Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusted-build-manifest
+          path: trusted-build-manifest.json
+          retention-days: 365   # long-term compliance record
+
+      - name: Write pipeline summary
+        run: |
+          python - <<'EOF'
+          import json, pathlib, os
+
+          m = json.loads(pathlib.Path("trusted-build-manifest.json").read_text())
+          b = m["build"]
+          g = m["gates_passed"]
+          d = m["artifact_digests"]
+
+          rows_gates   = "\n".join(f"| {k} | ✅ |" for k, v in g.items() if v)
+          rows_digests = "\n".join(
+              f"| `{name}` | `{digest[:16]}…` |"
+              for name, digest in d.items()
+          )
+
+          summary = f"""
+          ## ✅ Trusted Build — Promotion Successful
+
+          | Field        | Value |
+          |---|---|
+          | Image        | `{b["image_name"]}:{b["image_tag"][:12]}` |
+          | Commit       | `{b["commit_sha"][:12]}` |
+          | Ref          | `{b["ref"]}` |
+          | Run ID       | `{b["run_id"]}` |
+          | Actor        | `{b["actor"]}` |
+          | Built at     | `{b["built_at"]}` |
+
+          ### Security Gates
+
+          | Gate | Status |
+          |---|---|
+          {rows_gates}
+
+          ### Artifact Digests (SHA-256, truncated)
+
+          | Artifact | Digest |
+          |---|---|
+          {rows_digests}
+          """
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary)
+          EOF
